@@ -64,6 +64,41 @@ test("a route without a host inherits the outer host instead of introducing a lo
     assert.deepEqual(f.resolve(), { threadId: firstId, hostId: remoteHost });
 });
 
+test("a remote composer inside another thread's native route keeps its own host", (t) => {
+    const f = fixture(t, { value: { kind: "local", conversationId: firstId } });
+    f.fiber.return = { memoizedProps: { value: { routeKind: "local-thread", conversationId: firstId,
+        pathname: `/local/${firstId}`, search: `?hostId=${encodeURIComponent(remoteHost)}`, hostId: remoteHost } } };
+    const outer = { routeKind: "local-thread", conversationId: secondId,
+        pathname: `/local/${secondId}`, search: "", hostId: null };
+    f.fiber.return.return = { memoizedProps: { value: outer } };
+    assert.deepEqual(f.resolve(), { threadId: firstId, hostId: remoteHost });
+    outer.hostId = "local";
+    outer.search = "?hostId=local";
+    assert.deepEqual(f.resolve(), { threadId: firstId, hostId: remoteHost });
+
+    outer.conversationId = firstId;
+    outer.pathname = `/local/${firstId}`;
+    assert.equal(f.resolve(), null, "contradictory hosts for this thread must stay ambiguous");
+});
+
+test("a native local-thread route with no host query can identify a local composer", (t) => {
+    const f = fixture(t, { value: { routeKind: "local-thread", conversationId: firstId,
+        pathname: `/local/${firstId}`, search: "", hostId: null } });
+    assert.deepEqual(f.resolve(), { threadId: firstId, hostId: "local" });
+});
+
+test("an enclosing native route cannot replace a different or ambiguous composer identity", (t) => {
+    const f = fixture(t, { value: { routeKind: "local-thread", conversationId: firstId,
+        pathname: `/local/${firstId}`, search: "?hostId=local", hostId: "local" } });
+    f.fiber.child = { memoizedProps: { threadId: secondId, hostId: remoteHost } };
+    assert.deepEqual(f.resolve(), { threadId: secondId, hostId: remoteHost });
+    f.fiber.child.sibling = { memoizedProps: { threadId: firstId, hostId: "local" } };
+    assert.equal(f.resolve(), null);
+    delete f.fiber.child;
+    f.root.dataset.conversationId = secondId;
+    assert.equal(f.resolve()?.threadId, secondId);
+});
+
 test("conflicting explicit identity, outer-scope, or matching route hosts reject binding", (t) => {
     const f = fixture(t, { threadId: firstId, hostId: "local" });
     f.fiber.return = { memoizedProps: { value: { hostId: remoteHost } } };

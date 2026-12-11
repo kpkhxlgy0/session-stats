@@ -4,8 +4,20 @@ const { randomUUID } = require("node:crypto");
 const { createSnapshotProtocol } = require("./snapshot.cjs");
 const ReadMethods = new Set(["thread/read", "fs/getMetadata", "fs/readFile"]);
 
-// 此函数整体序列化到主页面，使用现有连接；不访问 Node 或更改应用的消息处理器。
-function requestInPage(options) {
+function validRemoteHost(hostId) {
+    return typeof hostId === "string" && hostId.length > 0 && hostId.length <= 512
+        && hostId.toLowerCase() !== "local" && !/[\u0000-\u001f\u007f-\u009f]/.test(hostId);
+}
+
+function missingFile(error) {
+    const code = typeof error?.code === "string" ? error.code : error?.data?.code;
+    if (typeof code === "string") return code === "ENOENT";
+    return /^(?:ENOENT(?:$|:)|No such file or directory(?: \(os error 2\))?$|The system cannot find the (?:file specified\. \(os error 2\)|path specified\. \(os error 3\))$)/i
+        .test(String(error?.message ?? ""));
+}
+
+// 旧版桥代码整体序列化到主页面，只使用现有连接和消息处理器，无需 Node。
+function requestInPage(options, missingFile) {
     return new Promise((resolve, reject) => {
         const { hostId, id, method, params, expiresAtMs, maxChars, cancelEvent } = options;
         const transfers = new Map();
@@ -176,9 +188,7 @@ function requestInPage(options) {
             if (message?.type !== "mcp-response" || message.hostId !== hostId || message.message?.id !== id) return;
             const response = message.message;
             if (response.error || !Object.hasOwn(response, "result")) {
-                const missing = response.error?.code === "ENOENT" || response.error?.data?.code === "ENOENT"
-                    || /^(?:ENOENT\b|No such file or directory\b|The system cannot find the (?:file|path) specified\b)|\(os error [23]\)\s*$/i
-                        .test(String(response.error?.message ?? ""));
+                const missing = method.startsWith("fs/") && missingFile(response.error);
                 finish(new Error(missing ? "Remote session stats source not found" : "Remote session stats request failed"));
             } else if (typeof response.result?.dataBase64 === "string"
                 && response.result.dataBase64.length > maxChars) {
@@ -208,9 +218,11 @@ function requestInPage(options) {
     });
 }
 
-function createRemoteTransport({ timeoutMs, maxChars } = {}) {
+function createRemoteTransport({ timeoutMs, maxChars, getWindowServices } = {}) {
     const pending = new Set();
     const leases = new Map();
+    const connectionScopes = new WeakMap();
+    let nextConnectionId = 0;
     let nextLeaseRevision = 0;
     const cancelEvent = `session-stats-cancel-${randomUUID()}`;
     let disposed = false;
@@ -223,7 +235,33 @@ function createRemoteTransport({ timeoutMs, maxChars } = {}) {
         } catch { /* 页面已销毁时无需清理页面监听器。 */ }
     }
 
-    async function send(frame, hostId, method, params, limits = {}) {
+    async function sendNative(route, options, requestTimeoutMs, check) {
+        const { method, params, expiresAtMs, maxChars } = options;
+        const beforeSend = () => {
+            if (disposed) throw new Error("Session stats disabled");
+            if (Date.now() >= expiresAtMs) throw new Error("Remote session stats request timed out");
+            check?.();
+            route.check();
+        };
+        beforeSend();
+        let result;
+        try {
+            result = await route.connection.sendAppServerRequest(method, params, beforeSend, { timeoutMs: requestTimeoutMs });
+        } catch (error) {
+            beforeSend();
+            if ((method === "fs/getMetadata" || method === "fs/readFile") && missingFile(error)) {
+                throw Object.assign(new Error("Remote session stats source not found"), { code: "ENOENT" });
+            }
+            throw new Error("Remote session stats request failed");
+        }
+        beforeSend();
+        if (method === "fs/readFile" && typeof result?.dataBase64 === "string" && result.dataBase64.length > maxChars) {
+            throw Object.assign(new Error("Remote session log exceeds size limit"), { code: "SESSION_STATS_LOG_TOO_LARGE" });
+        }
+        return result;
+    }
+
+    async function send(frame, hostId, method, params, limits = {}, route, check) {
         if (disposed) throw new Error("Remote stats request unavailable");
         if (!limits || typeof limits !== "object" || Array.isArray(limits)
             || ["timeoutMs", "maxChars"].some(key => limits[key] !== undefined
@@ -235,20 +273,27 @@ function createRemoteTransport({ timeoutMs, maxChars } = {}) {
         const responseLimit = Math.min(maxChars ?? (fileRequest ? 192 : 48) * 1024 * 1024, limits.maxChars ?? Infinity);
         const options = { hostId, id: `session-stats:${randomUUID()}`, method, params,
             expiresAtMs: Date.now() + requestTimeoutMs, maxChars: responseLimit, cancelEvent };
+        const native = route?.connection;
         let timer;
-        const entry = { frame };
+        const entry = { frame: native ? null : frame };
         pending.add(entry);
         try {
             return await new Promise((resolve, reject) => {
                 entry.reject = reject;
                 timer = setTimeout(() => {
-                    cancelPage(frame, options.id);
+                    if (!native) cancelPage(frame, options.id);
                     reject(new Error("Remote session stats request timed out"));
-                }, requestTimeoutMs + 1000);
-                Promise.resolve(frame.executeJavaScript(`(${requestInPage.toString()})(${JSON.stringify(options)})`))
-                    .then(resolve, reject);
+                }, requestTimeoutMs + (native ? 0 : 1000));
+                if (native) {
+                    sendNative(route, options, requestTimeoutMs, check).then(resolve, reject);
+                } else {
+                    route?.check();
+                    const script = `(${requestInPage.toString()})(${JSON.stringify(options)},${missingFile.toString()})`;
+                    Promise.resolve(frame.executeJavaScript(script)).then(resolve, reject);
+                }
             });
         } catch (error) {
+            if (native) throw error;
             const message = String(error?.message ?? error);
             if (message.includes("Remote session stats source not found")) {
                 throw Object.assign(new Error("Remote session stats source not found"), { code: "ENOENT" });
@@ -265,16 +310,15 @@ function createRemoteTransport({ timeoutMs, maxChars } = {}) {
         }
     }
 
-    async function request(frame, hostId, method, params, limits) {
+    async function request(frame, hostId, method, params, limits, route) {
         if (!ReadMethods.has(method)) throw new Error("Remote stats request unavailable");
-        return send(frame, hostId, method, params, limits);
+        return send(frame, hostId, method, params, limits, route);
     }
 
-    async function writeSnapshotRequest(frame, hostId, rolloutPath, threadId, options = {}) {
+    async function writeSnapshotRequest(frame, hostId, rolloutPath, threadId, options = {}, route) {
         const protocol = createSnapshotProtocol();
         const context = protocol.remoteContext(rolloutPath, threadId);
-        if (!context || typeof hostId !== "string" || !hostId.length || hostId.length > 512
-            || hostId.toLowerCase() === "local" || /[\u0000-\u001f\u007f-\u009f]/.test(hostId)
+        if (!context || !validRemoteHost(hostId)
             || !options || typeof options !== "object" || Array.isArray(options)
             || options.consumerId !== undefined && (!protocol.normalizeThreadId(options.consumerId)
                 || typeof options.active !== "boolean")
@@ -289,7 +333,7 @@ function createRemoteTransport({ timeoutMs, maxChars } = {}) {
         const rpc = async (method, params, maxChars = 65536) => {
             check();
             const result = await send(frame, hostId, method, params,
-                { timeoutMs: Math.max(1, deadline - Date.now()), maxChars });
+                { timeoutMs: Math.max(1, deadline - Date.now()), maxChars }, route, check);
             check();
             return result;
         };
@@ -327,26 +371,82 @@ function createRemoteTransport({ timeoutMs, maxChars } = {}) {
         return { requested: true };
     }
 
-    function requestSnapshot(frame, hostId, rolloutPath, threadId, options = {}) {
-        if (!options?.consumerId) return writeSnapshotRequest(frame, hostId, rolloutPath, threadId, options);
+    function requestSnapshot(frame, hostId, rolloutPath, threadId, options = {}, route) {
+        if (!options?.consumerId) return writeSnapshotRequest(frame, hostId, rolloutPath, threadId, options, route);
         const key = JSON.stringify([hostId, threadId, options.consumerId]);
         const previous = leases.get(key) ?? Promise.resolve();
-        const task = previous.catch(() => {}).then(() => writeSnapshotRequest(frame, hostId, rolloutPath, threadId, options));
+        const task = previous.catch(() => {}).then(() =>
+            writeSnapshotRequest(frame, hostId, rolloutPath, threadId, options, route));
         leases.set(key, task);
         task.finally(() => { if (leases.get(key) === task) leases.delete(key); }).catch(() => {});
         return task;
+    }
+
+    function connectionScope(connection) {
+        const previous = connectionScopes.get(connection);
+        if (previous) {
+            try {
+                previous.check?.();
+                return previous;
+            } catch { /* 宿主已切换认证状态，重新验证会话和路径。 */ }
+        }
+        const check = connection.captureRequestLifetime?.();
+        if (connection.captureRequestLifetime !== undefined && typeof check !== "function") {
+            throw new Error("Remote stats connection unavailable");
+        }
+        const scope = { id: ++nextConnectionId, check };
+        connectionScopes.set(connection, scope);
+        return scope;
+    }
+
+    function bind(frame, sender, hostId) {
+        const unavailable = () => new Error("Remote stats connection unavailable");
+        if (!validRemoteHost(hostId)) throw unavailable();
+        const resolveConnection = () => {
+            try {
+                if (disposed || !frame || !sender || sender.isDestroyed?.() || frame !== sender.mainFrame) throw unavailable();
+                const services = getWindowServices?.();
+                if (typeof services?.getContextForWebContents !== "function") return null;
+                if (services.isTrustedIpcSender?.(sender, frame) !== true) throw unavailable();
+                const context = services.getContextForWebContents(sender);
+                if (!context) throw unavailable();
+                const registry = context.appServerConnectionRegistry;
+                if (typeof registry?.getMaybeConnection !== "function") return null;
+                const connection = registry.getMaybeConnection(hostId);
+                if (typeof connection?.sendAppServerRequest !== "function") throw unavailable();
+                return connection;
+            } catch { throw unavailable(); }
+        };
+        // 固定同一窗口和连接，避免重连期间把已验证的路径交给另一个连接。
+        const connection = resolveConnection();
+        let scope;
+        try { if (connection) scope = connectionScope(connection); }
+        catch { throw unavailable(); }
+        const check = () => {
+            if (resolveConnection() !== connection) throw unavailable();
+            try { scope?.check?.(); }
+            catch { throw unavailable(); }
+        };
+        const route = { connection, check };
+        return {
+            connectionId: scope?.id,
+            check,
+            request: (method, params, limits) => request(frame, hostId, method, params, limits, route),
+            requestSnapshot: (rolloutPath, threadId, options) =>
+                requestSnapshot(frame, hostId, rolloutPath, threadId, options, route),
+        };
     }
 
     function dispose() {
         if (disposed) return;
         disposed = true;
         for (const frame of new Set([...pending].map((entry) => entry.frame))) {
-            cancelPage(frame);
+            if (frame) cancelPage(frame);
         }
         for (const entry of pending) entry.reject(new Error("Session stats disabled"));
         pending.clear();
     }
-    return { request, requestSnapshot, dispose };
+    return { request, requestSnapshot, bind, dispose };
 }
 
 module.exports = { createRemoteTransport };

@@ -236,7 +236,7 @@ function createSnapshotRemoteStore({ now = Date.now, pollMs,
         const threadId = protocol.normalizeThreadId(identity?.threadId);
         if (disposed || !hostId || !threadId || typeof request !== 'function')
             return unavailable(hostId, threadId, 'snapshot-identity');
-        const key = JSON.stringify([hostId, threadId]);
+        const key = JSON.stringify([hostId, threadId, identity.connectionId]);
         let entry = sessions.get(key);
         if (!entry)
         {

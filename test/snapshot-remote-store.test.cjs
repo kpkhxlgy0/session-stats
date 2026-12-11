@@ -93,6 +93,43 @@ test('a cold lookup reads only the fixed small snapshot and returns all publishe
         .every(call => !Object.hasOwn(call.budget, 'signal')));
 });
 
+test('the same host and thread on a replacement connection are verified independently of existing windows', async t =>
+{
+    const source = fixture(t);
+    const oldOwner = { ownerId: 'first', connectionId: 1, hostId: HostId, threadId: ThreadId };
+    const oldWindow = { ...oldOwner, ownerId: 'second' };
+    assert.equal((await source.stats(oldOwner)).tps, Metrics.tps);
+    assert.equal((await source.stats(oldWindow)).tps, Metrics.tps);
+    assert.equal(source.calls.filter(call => call.method === 'fs/readFile').length, 1);
+
+    const home = '/other/.codex', directory = home + '/.session-stats', file = `${directory}/${ThreadId}.json`;
+    const rolloutPath = Rollout.replace(Home, home);
+    const calls = [];
+    const stats = await source.store.getStats({ ...oldOwner, connectionId: 2 }, async (method, params) =>
+    {
+        calls.push({ method, params });
+        if (method === 'thread/read') return { thread: { id: ThreadId, path: rolloutPath } };
+        if (method === 'snapshot/request' || method === 'snapshot/release')
+        {
+            assert.equal(params.rolloutPath, rolloutPath);
+            return {};
+        }
+        assert.ok([home, directory, file].includes(params.path));
+        if (method === 'fs/getMetadata') return { isFile: params.path === file, isDirectory: params.path !== file,
+            isSymlink: false, createdAtMs: 2, modifiedAtMs: 2 };
+        assert.equal(method, 'fs/readFile');
+        return { dataBase64: Buffer.from(JSON.stringify(sample({ stats: { ...Metrics, tps: 42 } }))).toString('base64') };
+    });
+    assert.equal(stats.tps, 42);
+    assert.deepEqual(calls.filter(call => call.method === 'fs/readFile').map(call => call.params.path), [file]);
+    assert.equal(calls.find(call => call.method === 'snapshot/request')?.params.rolloutPath, rolloutPath);
+    assert.equal(source.calls.some(call => call.method === 'snapshot/release'), false);
+    assert.equal((await source.stats(oldWindow)).tps, Metrics.tps);
+    await source.store.release(oldWindow.ownerId);
+    assert.equal(source.calls.find(call => call.method === 'snapshot/release')?.params.rolloutPath, Rollout);
+    assert.equal(calls.some(call => call.method === 'snapshot/release'), false);
+});
+
 for (const home of ['D:\\Users\\runner\\.codex', '\\\\?\\D:\\Users\\runner\\.codex'])
 {
     test(`snapshot cold lookup supports native Windows home ${home}`, async t =>

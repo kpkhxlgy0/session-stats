@@ -22,7 +22,7 @@ module.exports = {
             const store = createSessionStore({ codexHome });
             const publisher = createSnapshotPublisher({ codexHome, store, installationRoot: __dirname });
             const remoteStore = createSnapshotRemoteStore();
-            const transport = createRemoteTransport();
+            const transport = createRemoteTransport({ getWindowServices: () => globalThis.__codexpp_window_services__ });
             const views = new Map();
             const releases = new Set();
             const drainKey = Symbol.for("codexpp:com.kpk.session-stats:publisher-drain");
@@ -84,8 +84,9 @@ module.exports = {
                 if (view) releaseOwner(view, identity.ownerId);
             });
             ipcMain.handle(channel, async (event, identity) => {
+                const { senderFrame: frame, sender } = event;
                 const { threadId, hostId, ownerId } = identity ?? {};
-                if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame
+                if (!frame || frame !== sender.mainFrame
                     || !validOwner(ownerId)
                     || typeof threadId !== "string"
                     || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(threadId)
@@ -93,31 +94,47 @@ module.exports = {
                     || /[\u0000-\u001f\u007f-\u009f]/.test(hostId)) {
                     return { status: "unavailable", threadId: null, hostId: null };
                 }
-                const view = viewFor(event.sender);
+                const unavailable = { status: "unavailable", threadId: threadId.toLowerCase(), hostId };
+                const view = viewFor(sender);
                 if (view.navigating || view.nativeWindow?.isVisible?.() === false || view.nativeWindow?.isMinimized?.()) {
                     releaseView(view);
-                    return { status: "unavailable", threadId: threadId.toLowerCase(), hostId };
+                    return unavailable;
+                }
+                let remote;
+                if (hostId !== "local") {
+                    try { remote = transport.bind(frame, sender, hostId); }
+                    catch {
+                        releaseOwner(view, ownerId);
+                        return unavailable;
+                    }
                 }
                 let interest = view.owners.get(ownerId);
-                if (interest && (interest.threadId !== threadId.toLowerCase() || interest.hostId !== hostId)) {
+                if (interest && (interest.threadId !== unavailable.threadId || interest.hostId !== hostId
+                    || interest.connectionId !== remote?.connectionId)) {
                     releaseOwner(view, ownerId);
                     interest = null;
                 }
                 if (!interest) {
-                    interest = { key: `${view.prefix}:${ownerId}`, threadId: threadId.toLowerCase(), hostId };
+                    interest = { key: `${view.prefix}:${ownerId}`, threadId: unavailable.threadId, hostId,
+                        connectionId: remote?.connectionId };
                     view.owners.set(ownerId, interest);
                 }
-                const bound = { threadId: threadId.toLowerCase(), hostId, ownerId: interest.key };
+                const bound = { threadId: interest.threadId, hostId, ownerId: interest.key, connectionId: interest.connectionId };
                 if (hostId === "local") {
                     await publisherReady;
                     if (stopped || view.owners.get(ownerId) !== interest)
                         return { status: "unavailable", threadId: bound.threadId, hostId };
                     return { ...await publisher.getStats(bound.threadId, { ownerId: interest.key }), hostId };
                 }
-                return remoteStore.getStats(bound, (method, params, limits) => ["snapshot/request", "snapshot/release"].includes(method)
-                    ? transport.requestSnapshot(event.senderFrame, hostId, params.rolloutPath, bound.threadId,
+                const stats = await remoteStore.getStats(bound, (method, params, limits) =>
+                    ["snapshot/request", "snapshot/release"].includes(method)
+                    ? remote.requestSnapshot(params.rolloutPath, bound.threadId,
                         { ...limits, consumerId: params.consumerId, active: method === "snapshot/request" })
-                    : transport.request(event.senderFrame, hostId, method, params, limits));
+                    : remote.request(method, params, limits));
+                if (stopped || view.owners.get(ownerId) !== interest) return unavailable;
+                try { remote.check(); }
+                catch { return unavailable; }
+                return stats;
             });
             // 通过调用方的主页面读取固定的最小标识，支持 Electron contextIsolation。
             ipcMain.handle(bindingChannel, async (event) => {

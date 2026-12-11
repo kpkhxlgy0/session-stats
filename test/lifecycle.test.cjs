@@ -78,20 +78,25 @@ test("disable and hot reload release the tweak IPC handler without touching othe
         };
         if (name === "./src/remote-transport.cjs") return {
             createRemoteTransport: () => ({
-                requestSnapshot: async (frame, hostId, rolloutPath, threadId, limits) => {
-                    demanded++;
+                bind(frame, sender, hostId) {
                     assert.equal(hostId, "remote-control:test");
-                    assert.equal(rolloutPath, "/rollout");
-                    assert.equal(threadId, "019f7463-6700-7000-8000-000000000001");
-                    assert.equal(limits.timeoutMs, 5000);
-                },
-                request: async (frame, hostId, method, params, limits) => {
+                    assert.equal(sender.mainFrame, frame);
                     transportedFrame = frame;
-                    assert.equal(hostId, "remote-control:test");
-                    assert.equal(method, "fs/readFile");
-                    assert.equal(params.path, "/snapshot.json");
-                    assert.deepEqual(limits, { timeoutMs: 5000, maxChars: 65536 });
-                    return { tps: 55 };
+                    return {
+                        check() {},
+                        requestSnapshot: async (rolloutPath, threadId, limits) => {
+                            demanded++;
+                            assert.equal(rolloutPath, "/rollout");
+                            assert.equal(threadId, "019f7463-6700-7000-8000-000000000001");
+                            assert.equal(limits.timeoutMs, 5000);
+                        },
+                        request: async (method, params, limits) => {
+                            assert.equal(method, "fs/readFile");
+                            assert.equal(params.path, "/snapshot.json");
+                            assert.deepEqual(limits, { timeoutMs: 5000, maxChars: 65536 });
+                            return { tps: 55 };
+                        },
+                    };
                 },
                 dispose: () => { transportDisposed++; },
             }),
@@ -220,7 +225,7 @@ test("remote cleanup cannot delay a reloaded local publisher and retains its tra
             };
         } };
         if (name === "./src/remote-transport.cjs") return { createRemoteTransport: () => {
-            const state = { disposals: 0, dispose() { this.disposals++; } };
+            const state = { disposals: 0, bind: () => ({ check() {} }), dispose() { this.disposals++; } };
             transports.push(state); return state;
         } };
         if (name === "./src/snapshot-publisher.cjs") return { createSnapshotPublisher: () => {

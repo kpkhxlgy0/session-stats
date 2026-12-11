@@ -443,6 +443,190 @@ const demandRollout = "/remote/.codex/sessions/2026/10/25/rollout-date-" + deman
 const demandPattern = new RegExp("^/remote/\\.codex/\\.session-stats/requests/" + demandId
     + "\\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.json$");
 
+function nativeFixture(t, options = {}) {
+    const connections = new Map();
+    const lookups = [];
+    let pageCalls = 0;
+    const frame = { executeJavaScript() {
+        pageCalls++;
+        throw new Error("mcp-request is no longer accepted from the view");
+    } };
+    const sender = { mainFrame: frame };
+    const registry = { getMaybeConnection(hostId) {
+        lookups.push(hostId);
+        return connections.get(hostId) ?? null;
+    } };
+    const context = { appServerConnectionRegistry: registry };
+    const services = {
+        isTrustedIpcSender: (contents, caller) => contents === sender && caller === frame,
+        getContextForWebContents: contents => contents === sender ? context : null,
+    };
+    const transport = createRemoteTransport({ timeoutMs: 1000, getWindowServices: () => services, ...options });
+    t.after(() => {
+        transport.dispose();
+        assert.equal(pageCalls, 0, "native requests must never use the retired page bridge");
+    });
+    return { sender, frame, context, services, connections, lookups, transport,
+        bind: (hostId = "remote-control:test") => transport.bind(frame, sender, hostId) };
+}
+
+const directoryMetadata = { isFile: false, isDirectory: true, isSymlink: false, createdAtMs: 1, modifiedAtMs: 1 };
+const nativeMissing = () => Object.assign(new Error("The system cannot find the file specified. (os error 2)"),
+    { jsonRpcCode: -32603 });
+
+test("the native transport uses the selected host for the same thread ID on differently rooted runners", async t => {
+    const f = nativeFixture(t);
+    for (const hostId of ["remote-control:a", "remote-control:b"]) {
+        const root = hostId.endsWith(":a") ? "/first" : "/second";
+        f.connections.set(hostId, { async sendAppServerRequest(method, params, beforeSend, options) {
+            beforeSend();
+            assert.equal(options.timeoutMs, 1000);
+            if (method === "thread/read") {
+                assert.deepEqual(params, { threadId: demandId, includeTurns: false });
+                return { thread: { id: demandId, path: root + demandRollout } };
+            }
+            assert.deepEqual({ method, params }, { method: "fs/readFile", params: { path: root + "/snapshot.json" } });
+            return { dataBase64: Buffer.from(hostId).toString("base64") };
+        } });
+    }
+    const samples = await Promise.all([...f.connections.keys()].map(async hostId => {
+        const bound = f.bind(hostId);
+        const { thread } = await bound.request("thread/read", { threadId: demandId, includeTurns: false });
+        const { dataBase64 } = await bound.request("fs/readFile", { path: thread.path.split("/remote/")[0] + "/snapshot.json" });
+        return Buffer.from(dataBase64, "base64").toString();
+    }));
+    assert.deepEqual(samples, ["remote-control:a", "remote-control:b"]);
+    assert.ok(f.lookups.every(hostId => f.connections.has(hostId)));
+});
+
+test("the native transport requires a trusted registered main frame and an exact connected host", t => {
+    const f = nativeFixture(t);
+    assert.throws(() => f.bind(), /unavailable/i);
+    f.connections.set("remote-control:test", {});
+    assert.throws(() => f.transport.bind({}, f.sender, "remote-control:test"), /unavailable/i);
+    assert.throws(() => f.transport.bind(f.frame, { mainFrame: f.frame }, "remote-control:test"), /unavailable/i);
+    f.services.getContextForWebContents = () => null;
+    assert.throws(() => f.bind(), /unavailable/i);
+});
+
+test("a reused native connection retires bindings when its authenticated lifetime changes", async t => {
+    const f = nativeFixture(t);
+    let lifetime = 0;
+    let sent = 0;
+    f.connections.set("remote-control:test", {
+        captureRequestLifetime() {
+            const captured = lifetime;
+            return () => { if (lifetime !== captured) throw new DOMException("Request source retired", "AbortError"); };
+        },
+        async sendAppServerRequest(method, params, beforeSend) {
+            beforeSend();
+            sent++;
+            return directoryMetadata;
+        },
+    });
+    const first = f.bind();
+    assert.equal(first.connectionId, f.bind().connectionId);
+    lifetime++;
+    const renewed = f.bind();
+    assert.notEqual(renewed.connectionId, first.connectionId);
+    await assert.rejects(first.request("fs/getMetadata", { path: "/old" }), /unavailable/i);
+    assert.deepEqual(await renewed.request("fs/getMetadata", { path: "/new" }), directoryMetadata);
+    assert.equal(sent, 1);
+});
+
+test("native demand treats the app-server's ENOENT as absence and permission errors as a stop gate", async t => {
+    const f = nativeFixture(t);
+    const writes = [];
+    let fileError = nativeMissing();
+    f.connections.set("remote-control:test", { async sendAppServerRequest(method, params, beforeSend) {
+        beforeSend();
+        if (method === "fs/getMetadata") {
+            if (demandPattern.test(params.path)) throw fileError;
+            return directoryMetadata;
+        }
+        assert.equal(method, "fs/writeFile");
+        writes.push(params);
+        return {};
+    } });
+    const bound = f.bind();
+    await bound.requestSnapshot(demandRollout, demandId);
+    assert.equal(writes.length, 1);
+    assert.match(writes[0].path, demandPattern);
+    assert.equal(JSON.parse(Buffer.from(writes[0].dataBase64, "base64")).threadId, demandId);
+    for (const error of [
+        Object.assign(new Error("Permission denied at /private/file (os error 2)"), { jsonRpcCode: -32603 }),
+        Object.assign(nativeMissing(), { code: "EACCES" }),
+        new Error("Connection for host ID remote-control:test not found"),
+    ]) {
+        fileError = error;
+        await assert.rejects(bound.requestSnapshot(demandRollout, demandId), e => e.code !== "ENOENT"
+            && !e.message.includes("/private/file"));
+    }
+    assert.equal(writes.length, 1);
+    await assert.rejects(bound.request("fs/writeFile", writes[0]), /unavailable/);
+});
+
+test("a timed-out, aborted, or replaced native lease cannot be dispatched when readiness returns", async t => {
+    for (const mode of ["expired", "aborted", "disposed", "replaced"]) {
+        const f = nativeFixture(t);
+        const signal = new AbortController();
+        let markReady, beforeWrite, writes = 0;
+        const queued = new Promise(resolve => { beforeWrite = resolve; });
+        f.connections.set("remote-control:test", { async sendAppServerRequest(method, params, beforeSend) {
+            if (method === "fs/getMetadata") {
+                beforeSend();
+                if (demandPattern.test(params.path)) throw nativeMissing();
+                return directoryMetadata;
+            }
+            assert.equal(method, "fs/writeFile");
+            await new Promise(resolve => { markReady = resolve; beforeWrite(); });
+            beforeSend();
+            writes++;
+            return {};
+        } });
+        const attempt = f.bind().requestSnapshot(demandRollout, demandId,
+            { signal: signal.signal, timeoutMs: mode === "expired" ? 30 : 1000 });
+        const failed = assert.rejects(attempt);
+        await Promise.race([queued, failed]);
+        assert.equal(typeof markReady, "function");
+        if (mode === "expired") await failed;
+        else if (mode === "aborted") signal.abort();
+        else if (mode === "disposed") f.transport.dispose();
+        else f.connections.set("remote-control:test", { sendAppServerRequest() { assert.fail("rerouted write"); } });
+        markReady();
+        await failed;
+        await new Promise(setImmediate);
+        assert.equal(writes, 0);
+    }
+});
+
+test("native reads preserve size and time limits without resending denied requests", async t => {
+    const f = nativeFixture(t);
+    let attempts = 0;
+    let reply = () => ({ dataBase64: "A".repeat(65) });
+    f.connections.set("remote-control:test", { async sendAppServerRequest(method, params, beforeSend, options) {
+        attempts++;
+        assert.equal(options.timeoutMs, 50);
+        beforeSend();
+        return reply();
+    } });
+    const bound = f.bind();
+    const read = () => bound.request("fs/readFile", { path: "/snapshot.json" }, { timeoutMs: 50, maxChars: 64 });
+    await assert.rejects(read(), { code: "SESSION_STATS_LOG_TOO_LARGE" });
+    reply = () => { throw Object.assign(new Error("login required"), { code: "login-required" }); };
+    await assert.rejects(read(), /failed/);
+    reply = () => new Promise(() => {});
+    await assert.rejects(read(), /timed out/i);
+    assert.equal(attempts, 3);
+});
+
+test("binding an older host without window services retains its page bridge", async t => {
+    const f = fixture(t, (envelope, emit) => emit(response(envelope, { found: true })));
+    const bound = f.transport.bind(f.frame, { mainFrame: f.frame }, "host");
+    const result = await bound.request("fs/getMetadata", { path: "/remote" });
+    assert.equal(result.found, true);
+});
+
 function demandFixture(t, { existing, linkedDirectory = false, onMetadata } = {}) {
     const calls = [], writes = [];
     const f = fixture(t, (envelope, emit) => {

@@ -34,12 +34,23 @@ function createBindings() {
         return { threadId: candidate.threadId, hostId: explicit[0] ?? "local" };
     }
 
-    function scopeHosts(props) {
-        return [props?.hostId, props?.threadKey?.hostId, props?.value?.hostId];
-    }
-
-    function scopeRoutes(props) {
-        return [routeIdentity(props?.location), routeIdentity(props?.value?.location)].filter(Boolean);
+    function readScope(props) {
+        const value = props?.value;
+        const hosts = [props?.hostId, props?.threadKey?.hostId];
+        const routes = [routeIdentity(props?.location), routeIdentity(value?.location)].filter(Boolean);
+        const locationRoute = routes[0];
+        const parsed = value?.routeKind === "local-thread" ? routeIdentity(value) : null;
+        const nativeRoute = parsed && parsed.threadId === identity(value)?.threadId ? parsed : null;
+        if (nativeRoute) {
+            // 新版 RouteScope 可以嵌套；它的主机只属于这条路由，空主机表示路由没有指定主机。
+            routes.push(nativeRoute);
+            if (value.hostId != null && value.hostId !== nativeRoute.hostId) {
+                routes.push({ threadId: nativeRoute.threadId, hostId: value.hostId });
+            }
+        } else {
+            hosts.push(value?.hostId);
+        }
+        return { hosts, routes, locationRoute, nativeRoute };
     }
 
     function resolveConversation(root, api, win) {
@@ -48,22 +59,24 @@ function createBindings() {
         let scopedBound = null;
         let direct = null;
         let route = null;
+        let nativeRoute = null;
         const hosts = [];
         const routes = [];
         for (let node = fiber, depth = 0; node && depth < 80; node = node.return, depth++) {
             const props = node.memoizedProps;
             if (!props || typeof props !== "object") continue;
             const scoped = props.value;
-            hosts.push(...scopeHosts(props));
+            const scope = readScope(props);
+            hosts.push(...scope.hosts);
             if (scoped?.kind === "new" || scoped?.kind === "cloud") return null;
             if (scoped?.kind === "local" || scoped?.kind === "codex") {
                 const bound = identity(scoped);
                 if (bound) scopedBound ??= bound;
             }
             direct ??= identity(props.threadKey) ?? identity(props);
-            const nodeRoutes = scopeRoutes(props);
-            routes.push(...nodeRoutes);
-            route ??= nodeRoutes[0];
+            routes.push(...scope.routes);
+            route ??= scope.locationRoute;
+            nativeRoute ??= scope.nativeRoute;
         }
         const windowRoute = routeIdentity(win.location);
         if (windowRoute) routes.push(windowRoute);
@@ -81,8 +94,9 @@ function createBindings() {
             if (!node || visited.has(node)) continue;
             visited.add(node);
             const props = node.memoizedProps;
-            const nodeHosts = [...scope.hosts, ...scopeHosts(props)];
-            const nodeRoutes = [...scope.routes, ...scopeRoutes(props)];
+            const childScope = readScope(props);
+            const nodeHosts = [...scope.hosts, ...childScope.hosts];
+            const nodeRoutes = [...scope.routes, ...childScope.routes];
             const candidate = identity(props?.threadKey) ?? identity(props);
             if (candidate) {
                 const bound = bind(candidate, nodeHosts, nodeRoutes);
@@ -96,7 +110,8 @@ function createBindings() {
         if (candidates.size === 1) return [...candidates.values()][0];
         const domBound = identity({ conversationId: root.dataset.conversationId });
         if (domBound) return bind(domBound, hosts, routes);
-        return windowRoute ? bind(windowRoute, hosts, routes) : null;
+        const fallbackRoute = nativeRoute ?? windowRoute;
+        return fallbackRoute ? bind(fallbackRoute, hosts, routes) : null;
     }
 
     function resolveSubagent(root, api) {
